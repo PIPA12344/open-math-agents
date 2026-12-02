@@ -176,6 +176,35 @@ class PendingIndexTest(unittest.TestCase):
         self.assertEqual(published[3], "proof: renamed")
         self.assertEqual(published[7], "A new submission")
 
+    def test_batch_files_follow_the_actual_open_revision(self):
+        one = dict(pr(177136), id="first", baseRefName="main", title="[batch] 2 files: title can be truncated")
+        two = dict(pr(177480), id="second", baseRefName="main", title="[batch] more files")
+        index.refresh(self.db, Pages((True, None, page([one, two])), (False, None, page([]))), NOW)
+        actual = [{"path": "statements/mo-486632.lean", "changeType": "ADDED"},
+                  {"path": "proofs/oeis-a079853.R1.H1.lean", "changeType": "MODIFIED"}]
+        large = [{"path": f"proofs/p-{n}.lean", "changeType": "ADDED"} for n in range(100)]
+        excluded = [{"path": "proofs/deleted.lean", "changeType": "DELETED"},
+                    {"path": "README.md", "changeType": "MODIFIED"}]
+        api = Mock(remaining=1000)
+        api.files.side_effect = [
+            [dict(one, changedFiles=2, files=page(actual)), dict(two, changedFiles=102, files=page(large, "p2"))],
+            [dict(two, changedFiles=102, files=page(excluded))],
+        ]
+        index.refresh_batch_files(self.db, api)
+        records = {row["number"]: row for row in self.rows()}
+        self.assertEqual(records[177136]["batchFiles"], [f["path"] for f in actual])
+        self.assertEqual(records[177480]["batchFiles"], [f["path"] for f in large])
+        api.files.assert_called_with(["second"], 100, "p2")
+
+        # A force-push invalidates the old paths even if the next file lookup is incomplete.
+        newer = dict(one, headRefOid="f" * 40)
+        index.refresh(self.db, Pages((False, None, page([newer, dict(two, state="CLOSED")]))), NOW+10)
+        api.files.side_effect = None
+        api.files.return_value = [dict(one, changedFiles=2, files=page(actual))]
+        index.refresh_batch_files(self.db, api)
+        self.assertEqual([row["number"] for row in self.rows()], [177136])
+        self.assertNotIn("batchFiles", self.rows()[0])
+
 
 if __name__ == "__main__":
     unittest.main()

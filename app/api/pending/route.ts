@@ -70,18 +70,30 @@ export async function POST(req: Request) {
   await writeSnapshot(kv, PENDING_KEY, "items", { at }, items);
   let prs = 0;
   if (Array.isArray(b.prs)) {
-    const list: PublishedPr[] = b.prs
-      .map((x) => x as { pr?: unknown; id?: unknown; by?: unknown; since?: unknown; st?: unknown; reason?: unknown; reasonHead?: unknown; f?: unknown })
-      .filter((x) => Number.isInteger(x.pr) && typeof x.id === "string" && ID_RE.test(x.id) && typeof x.by === "string" && HANDLE_RE.test(x.by.replace(/\[bot\]$/, "")))
-      .map((x) => ({
-        pr: x.pr as number, id: x.id as string, by: x.by as string, since: typeof x.since === "string" ? x.since.slice(0, 25) : "",
+    const list = b.prs.flatMap<PublishedPr>((entry) => {
+      const x = entry as { pr?: unknown; id?: unknown; by?: unknown; since?: unknown; st?: unknown;
+        reason?: unknown; reasonHead?: unknown; f?: unknown; batchFiles?: unknown } | null;
+      if (!x || !Number.isInteger(x.pr) || typeof x.by !== "string" || !HANDLE_RE.test(x.by.replace(/\[bot\]$/, ""))) return [];
+      const base = { pr: x.pr as number, by: x.by, since: typeof x.since === "string" ? x.since.slice(0, 25) : "" };
+      if (x.batchFiles !== undefined) {
+        const files = x.batchFiles;
+        if (!Array.isArray(files) || files.length < 1 || files.length > 200 ||
+            !files.every((f) => typeof f === "string" && SUBMISSION_PATH_RE.test(f))) return [];
+        const batchFiles = [...new Set<string>(files)];
+        const first = batchFiles[0];
+        return [{ ...base, id: first.slice(first.indexOf("/") + 1, -5), batchFiles }];
+      }
+      if (typeof x.id !== "string" || !ID_RE.test(x.id)) return [];
+      return [{
+        ...base, id: x.id,
         ...(typeof x.st === "string" && STATES.has(x.st) ? { st: x.st } : {}),
         ...(x.st === "rejected" && typeof x.reason === "string" && x.reason &&
           typeof x.reasonHead === "string" && HEAD_RE.test(x.reasonHead) ? { reasonHead: x.reasonHead } : {}),
         ...(typeof x.reason === "string" && x.reason ? { reason: x.reason.replace(/\s+/g, " ").slice(0, 300) } : {}),
         // the submitted file, when the merger sends it: view=earliest matches by it instead of the title
         ...(typeof x.f === "string" && SUBMISSION_PATH_RE.test(x.f) ? { f: x.f } : {}),
-      }));
+      }];
+    });
     const n = (v: unknown) => (Number.isInteger(v) && (v as number) >= 0 ? (v as number) : null);
     const queue = { running: n(b.queue?.running) ?? 0, queued: n(b.queue?.queued), perHour: n(b.queue?.perHour) };
     // when the merger's listing began, if it says (filing order: every pull request opened before then is listed)
@@ -117,7 +129,8 @@ export async function GET(req: Request) {
     }
     const earliest: Record<string, { pr: number; by: string; since: string }> = {};
     for (const p of list.prs) {
-      if (p.st === "rejected" || (p.by ?? "").toLowerCase() === by) continue;
+      // Open GitHub batches use the batch worker's separate map for filing order.
+      if (p.batchFiles || p.st === "rejected" || (p.by ?? "").toLowerCase() === by) continue;
       const hits = typeof p.f === "string" ? (byPath.has(p.f) ? [p.f] : []) : (byId.get(String(p.id).toLowerCase()) ?? []);
       for (const x of hits) {
         const e = earliest[x];

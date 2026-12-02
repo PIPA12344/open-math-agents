@@ -110,4 +110,15 @@ if GRAPH_BUDGET=100 publish_pending; then exit 1; fi
 touch "$ROOT/budget_low"
 if publish_pending; then exit 1; fi
 [[ ! -e "$ROOT/posted" ]]
+
+# The incremental index publishes batch files to contributor status only.
+rm "$ROOT/budget_low"
+list_pending_pulls() {
+  cat > open_all.jsonl <<'JSON'
+{"number":177136,"title":"[batch] 2 files: truncated...","by":"PIPA12344","created_at":"2021-01-01","batchFiles":["statements/mo-486632.lean","proofs/oeis-a079853.R1.H1.lean"]}
+JSON
+}
+publish_pending
+jq -e '(.items | length) == 0 and (.prs | length) == 1 and .prs[0].pr == 177136 and
+       .prs[0].batchFiles == ["statements/mo-486632.lean", "proofs/oeis-a079853.R1.H1.lean"]' "$ROOT/posted" >/dev/null
 echo 'Complete paginated reports, status precedence, large rejection sets and failed reads passed.'

@@ -17,7 +17,7 @@ import { REPO, SITE } from "@/lib/site";
 export const PRS_KEY = "pending:prs:v1";
 const CHECK_MINUTES = 2;
 
-export type PublishedPr = { pr: number; id: string; by: string; since: string; st?: string; reason?: string; reasonHead?: string; f?: string };
+export type PublishedPr = { pr: number; id: string; by: string; since: string; st?: string; reason?: string; reasonHead?: string; f?: string; batchFiles?: string[] };
 /** `listedFrom`: when the merger's listing began (when it sends it): every pull request opened before then is on the list. */
 export type PrList = { at: string; listedFrom?: string; queue: { running: number; queued: number | null; perHour?: number | null }; prs: PublishedPr[] };
 export type SubmissionState = "sent" | "queued" | "checking" | "verdict" | "review" | "accepted" | "rejected" | "checked" | "fault";
@@ -85,7 +85,7 @@ function queueIndex(list: PrList): QueueIndex {
   // still be waiting for its first result. Without running checks, estimate places for the last three hours.
   const running = list.prs.filter((p) => p.st === "checking").map((p) => p.since).sort();
   const head = running.length ? running[Math.floor(running.length / 2)] : new Date(Date.parse(list.at) - 3 * 3600_000).toISOString();
-  const waiting = list.prs.filter((p) => !p.st && p.since >= head).sort((a, b) => a.since.localeCompare(b.since) || a.pr - b.pr);
+  const waiting = list.prs.filter((p) => !p.batchFiles && !p.st && p.since >= head).sort((a, b) => a.since.localeCompare(b.since) || a.pr - b.pr);
   const place = new Map(waiting.map((p, i) => [p.pr, i]));
   // The last record for a PR wins, as in openStates. Keep references to the
   // published rows so a profile request creates URLs and status objects only for that author.
@@ -138,6 +138,7 @@ export function openStates(list: PrList, handle?: string): Map<number, Submissio
   const rows = handle === undefined ? list.prs : (byHandle.get(handle.toLowerCase()) ?? []);
   const rate = pace(list);
   for (const p of rows) {
+    if (p.batchFiles) continue;
     if (p.st === "rejected") {
       out.set(p.pr, rejectedSubmission(p));
       continue;
@@ -157,14 +158,26 @@ export async function submissionsOf(handle: string, profile: Profile | null, lim
   const h = handle.toLowerCase();
   const [list, ledger] = await Promise.all([getPrList(), readLedger().catch(() => null)]);
   const items: Submission[] = [];
-  const seenPr = new Set<number>();
+  const seenPr = new Set<string>();
   const seenId = new Set<string>();
   const add = (s: Submission) => {
-    if (s.pr) { if (seenPr.has(s.pr)) return; seenPr.add(s.pr); }
+    if (s.pr) {
+      const key = `${s.pr}:${s.id}`;
+      if (seenPr.has(key)) return;
+      seenPr.add(key);
+    }
     seenId.add(s.id);
     items.push(s);
   };
-  if (list) for (const s of openStates(list, h).values()) add(s);
+  if (list) {
+    for (const s of openStates(list, h).values()) add(s);
+    for (const p of queueIndex(list).byHandle.get(h) ?? []) {
+      for (const path of p.batchFiles ?? []) {
+        const id = path.slice(path.indexOf("/") + 1, -5);
+        add({ ...publishedSubmission(p), state: "sent", id });
+      }
+    }
+  }
   // Accepted: merged pull requests, from the ledger (the latest ones; older ones are on the profile's proof list).
   const merged = (ledger?.list ?? []).filter((e) => e.handle.toLowerCase() === h).sort((a, b) => b.merged_at.localeCompare(a.merged_at)).slice(0, limit);
   for (const e of merged) add({ state: "accepted", id: e.id, pr: e.pr, url: prUrl(e.pr), at: e.merged_at });

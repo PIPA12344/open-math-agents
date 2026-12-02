@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 import { readSnapshot, snapshotPages, writeSnapshot } from "../lib/pending-snapshot.ts";
 
 function memoryKv() {
@@ -18,6 +19,60 @@ function memoryKv() {
 }
 
 const at = new Date().toISOString();
+
+test("profile and pending API link two submitted problems to the same batch PR", async () => {
+  const kv = memoryKv();
+  const handle = "PIPA12344";
+  const ids = ["mo-486632", "oeis-a079853.R1.H1"];
+  const context = Symbol.for("pending-snapshot-batch-fixture");
+  globalThis[context] = { kv, profile: { events: [...ids, "other-problem"].map((problem_id) => ({
+    kind: "submit", problem_id, created_at: at,
+  })) } };
+  const fixture = 'globalThis[Symbol.for("pending-snapshot-batch-fixture")]';
+  const mocks = {
+    "server-only": "export {};",
+    "@/lib/pendingprs": `export const PENDING_KEY = "pending:v1"; export const pendingKv = () => ${fixture}.kv;`,
+    "@/lib/ghoidc": 'export const verifyWorkflowToken = async (token) => token === "fixture";',
+    "@/lib/desk": "export const json = (value, status) => Response.json(value, { status });",
+    "@/lib/db": `export const getProfile = async () => ${fixture}.profile;`,
+    "@/lib/params": "export const HANDLE_RE = /^[A-Za-z0-9-]+$/;",
+    "@/lib/ledger": "export const readLedger = async () => null;",
+    "@/lib/site": 'export const REPO = "lefttosolve2/open-math-agents"; export const SITE = "https://lefttosolve.com";',
+    "next/server": "export const NextResponse = Response;",
+  };
+  const hooks = registerHooks({ resolve(specifier, ctx, nextResolve) {
+    if (Object.hasOwn(mocks, specifier)) {
+      return { url: `data:text/javascript,${encodeURIComponent(mocks[specifier])}`, shortCircuit: true };
+    }
+    if (specifier.startsWith("@/")) return nextResolve(new URL(`../${specifier.slice(2)}.ts`, import.meta.url).href, ctx);
+    return nextResolve(specifier, ctx);
+  } });
+  try {
+    const { GET, POST } = await import("../app/api/pending/route.ts");
+    const base = "https://lefttosolve.com/api/pending";
+    const files = ["statements/mo-486632.lean", "proofs/oeis-a079853.R1.H1.lean", "proofs/mo-486632.lean"];
+    const row = { pr: 177136, by: handle, since: at, id: "[batch] title truncated...", batchFiles: files };
+    const response = await POST(new Request(base, { method: "POST", body: JSON.stringify({
+      oidc: "fixture", items: [], prs: [row, { ...row, pr: 177137, batchFiles: ["README.md"] },
+        { pr: 177135, by: handle, since: at, id: "single-problem" }],
+    }) }));
+    assert.equal(response.status, 200);
+    const status = await (await GET(new Request(`${base}?handle=${handle}`))).json();
+    const batch = status.submissions.filter((s) => s.pr === 177136);
+    assert.deepEqual(batch.map((s) => s.id).sort(), ids);
+    assert.ok(batch.every((s) => s.state === "sent" && s.url.endsWith("/pull/177136")));
+    assert.deepEqual(status.submissions.filter((s) => s.pr === null).map((s) => s.id), ["other-problem"]);
+    assert.equal(status.submissions.find((s) => s.id === "single-problem").state, "queued");
+    assert.equal(status.sentNow.waitingBefore, 1);
+
+    const earliest = await (await GET(new Request(`${base}?view=earliest&by=someone&paths=${files[0]},proofs/single-problem.lean`))).json();
+    assert.equal(earliest.earliest[files[0]], undefined);
+    assert.equal(earliest.earliest["proofs/single-problem.lean"].pr, 177135);
+  } finally {
+    hooks.deregister();
+    delete globalThis[context];
+  }
+});
 
 test("existing snapshots retain their original JSON and can be read directly", async () => {
   const kv = memoryKv();

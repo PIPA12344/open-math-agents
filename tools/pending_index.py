@@ -12,6 +12,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
+FILE_PATH = re.compile(r"(proofs|reductions|statements)/([A-Za-z0-9_.'-]{1,200})\.lean")
+
+
+def submission_file(file):
+    match = FILE_PATH.fullmatch(file["path"])
+    if match and (file["changeType"] == "ADDED" or (match[1] == "proofs" and file["changeType"] == "MODIFIED")):
+        return match
+    return None
+
+
 def utc(second):
     return datetime.fromtimestamp(second, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -55,12 +65,13 @@ class GitHub:
         self.remaining = result["data"]["rateLimit"]["remaining"]
         return result["data"]["repository"]["pullRequests"]
 
-    def files(self, node_ids):
-        query = """query($ids:[ID!]!){nodes(ids:$ids){... on PullRequest{
-          id number state baseRefName headRefOid changedFiles files(first:1){nodes{path changeType}}
+    def files(self, node_ids, limit=1, after=None):
+        query = """query($ids:[ID!]!,$limit:Int!,$after:String){nodes(ids:$ids){... on PullRequest{
+          id number state baseRefName headRefOid changedFiles
+          files(first:$limit,after:$after){nodes{path changeType} pageInfo{hasNextPage endCursor}}
         }} rateLimit{remaining}}"""
         result = self.request("graphql", "--input", "-", timeout=8, attempts=1, body=json.dumps(
-            {"query": query, "variables": {"ids": node_ids}}))
+            {"query": query, "variables": {"ids": node_ids, "limit": limit, "after": after}}))
         if result.get("errors"):
             raise Deferred("partial file lookup")
         self.remaining = result["data"]["rateLimit"]["remaining"]
@@ -85,6 +96,7 @@ def open_index(path, repo):
     with db:
         db.execute("CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS file_titles(pr INTEGER PRIMARY KEY, head TEXT NOT NULL, problem TEXT)")
+        db.execute("CREATE TABLE IF NOT EXISTS batch_files(pr INTEGER PRIMARY KEY, head TEXT NOT NULL, paths TEXT NOT NULL)")
         for table in ("live", "census"):
             db.execute(f"CREATE TABLE IF NOT EXISTS {table}(pr INTEGER PRIMARY KEY, created TEXT NOT NULL, github_id INTEGER NOT NULL, body TEXT NOT NULL)")
         if meta(db, "repo") not in (None, repo):
@@ -234,13 +246,67 @@ def refresh_file_titles(db, api):
                         files = row["files"]["nodes"]
                         if len(files) != 1:
                             continue
-                        file = files[0]
-                        match = re.fullmatch(r"(proofs|reductions|statements)/([A-Za-z0-9_.'-]{1,200})\.lean", file["path"])
-                        if match and (file["changeType"] == "ADDED" or (match[1] == "proofs" and file["changeType"] == "MODIFIED")):
+                        match = submission_file(files[0])
+                        if match:
                             problem = match[2]
                     db.execute("INSERT OR REPLACE INTO file_titles VALUES (?,?,?)", (row["number"], row["headRefOid"], problem))
         except (Deferred, KeyError, TypeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
             print(f"pending index: file lookups will resume ({exc})", file=sys.stderr)
+            break
+
+
+def refresh_batch_files(db, api):
+    deadline = time.monotonic() + 25
+    with db:
+        db.execute("DELETE FROM batch_files WHERE pr NOT IN (SELECT pr FROM live)")
+    query = """
+        SELECT l.pr, json_extract(l.body, '$.head'), json_extract(l.body, '$.file_node')
+        FROM live l LEFT JOIN batch_files b ON b.pr=l.pr AND b.head=json_extract(l.body, '$.head')
+        WHERE b.pr IS NULL AND json_extract(l.body, '$.file_node') IS NOT NULL
+        AND lower(ltrim(json_extract(l.body, '$.title'))) LIKE '[batch]%'"""
+    # Give older outstanding batches a turn even during a continuous surge.
+    pending = db.execute(query + " ORDER BY l.created, l.github_id LIMIT 10").fetchall()
+    if len(pending) == 10:
+        oldest = set(pending)
+        newest = db.execute(query + " ORDER BY l.created DESC, l.github_id DESC LIMIT 30").fetchall()
+        pending += [row for row in newest if row not in oldest][:20]
+
+    def current(row):
+        return (row["state"], row["baseRefName"], row["number"], row["headRefOid"], row["changedFiles"])
+
+    for start in range(0, len(pending), 10):
+        if api.remaining < 200 or time.monotonic() + 8 > deadline:
+            break
+        expected = {node: (number, head) for number, head, node in pending[start:start+10]}
+        try:
+            for row in api.files(list(expected), 100):
+                if not row or expected.get(row["id"]) != (row["number"], row["headRefOid"]):
+                    continue
+                signature = current(row)
+                count = row["changedFiles"]
+                if signature[:2] != ("OPEN", "main") or type(count) is not int or not 0 <= count <= 200:
+                    continue
+                files = row["files"]["nodes"]
+                info = row["files"]["pageInfo"]
+                if info["hasNextPage"]:
+                    cursor = info["endCursor"]
+                    if not cursor or api.remaining < 200 or time.monotonic() + 8 > deadline:
+                        continue
+                    followup = api.files([row["id"]], 100, cursor)
+                    if len(followup) != 1 or not followup[0] or current(followup[0]) != signature:
+                        continue
+                    rest = followup[0]["files"]
+                    if rest["pageInfo"]["hasNextPage"]:
+                        continue
+                    files = files + rest["nodes"]
+                if len(files) != count or len({file["path"] for file in files}) != count:
+                    continue
+                paths = [file["path"] for file in files if submission_file(file)]
+                with db:
+                    db.execute("INSERT OR REPLACE INTO batch_files VALUES (?,?,?)",
+                               (row["number"], row["headRefOid"], json.dumps(paths)))
+        except (Deferred, KeyError, TypeError, ValueError, OSError, subprocess.TimeoutExpired) as exc:
+            print(f"pending index: batch file lookups will resume ({exc})", file=sys.stderr)
             break
 
 
@@ -249,14 +315,20 @@ def write_rows(db, path):
     with temp.open("w") as output:
         # GitHub orders equal creation timestamps by the underlying PR database ID.
         # Concurrently opened PRs can receive repository numbers in a different order.
-        for body, problem in db.execute("""
-                SELECT l.body, f.problem FROM live l LEFT JOIN file_titles f
+        for body, problem, paths in db.execute("""
+                SELECT l.body, f.problem, b.paths FROM live l LEFT JOIN file_titles f
                 ON f.pr=l.pr AND json_extract(l.body, '$.file_node') IS NOT NULL AND f.head=json_extract(l.body, '$.head')
+                LEFT JOIN batch_files b ON b.pr=l.pr AND b.head=json_extract(l.body, '$.head')
+                AND json_extract(l.body, '$.file_node') IS NOT NULL
+                AND lower(ltrim(json_extract(l.body, '$.title'))) LIKE '[batch]%'
                 ORDER BY l.created DESC, l.github_id DESC"""):
-            # The publisher reads this field as a problem ID. The index keeps the original title.
-            if problem is not None:
+            if problem is not None or paths is not None:
                 row = json.loads(body)
-                row["title"] = problem
+                if problem is not None:
+                    # For one-file submissions with nonstandard titles, publish the verified ID.
+                    row["title"] = problem
+                else:
+                    row["batchFiles"] = json.loads(paths)
                 body = json.dumps(row, separators=(",", ":"), ensure_ascii=False)
             output.write(body + "\n")
     os.replace(temp, path)
@@ -278,6 +350,7 @@ def main():
                 api = GitHub(repo, root)
                 refresh(db, api, int(time.time()))
                 refresh_file_titles(db, api)
+                refresh_batch_files(db, api)
                 write_rows(db, Path(output))
             finally:
                 db.close()
